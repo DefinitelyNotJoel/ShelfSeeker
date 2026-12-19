@@ -1,81 +1,125 @@
 import React, { useState, useEffect, useRef } from "react";
-import { 
-  Book as BookIcon, 
-  Camera, 
-  Upload, 
-  Search, 
-  Settings, 
-  Check, 
-  Plus, 
-  Trash, 
-  Sparkles, 
-  ArrowRight, 
-  Bookmark, 
-  ThumbsUp, 
-  AlertTriangle, 
-  ListFilter, 
-  CheckCircle, 
-  RefreshCw, 
+import {
+  Book as BookIcon,
+  Camera,
+  Upload,
+  Search,
+  Settings,
+  Check,
+  Trash,
+  Sparkles,
+  ArrowRight,
+  AlertTriangle,
+  CheckCircle,
+  RefreshCw,
   FileText,
-  User,
-  Heart,
-  HelpCircle,
-  X
+  Star,
+  X,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
-import { Book, ReadingPreferences, ScanHistoryItem } from "./types";
-import { PRESET_SHELVES, generateBookshelfSVG } from "./presets";
+import {
+  Book,
+  GoodreadsSyncFeedback,
+  ReadingPreferences,
+  ScanHistoryItem,
+  ScanResponseMeta,
+} from "./types";
+import {
+  parseGoodreadsCsv,
+  StructuredReadingBook,
+} from "./utils/goodreadsCsv";
+import {
+  deriveLegacyReadBooksStrings,
+  mergeGoodreadsCsvIntoHistory,
+  mergeGoodreadsSyncIntoHistory,
+  migrateStoredPreferences,
+} from "./utils/storageMigration";
 
 export default function App() {
   // --- STATE ---
   const [preferences, setPreferences] = useState<ReadingPreferences>({
     goodreadsUserId: "81796531-joel-sinofsky",
-    favoriteGenres: ["Sci-Fi",  "Computer Science", "Philosophy", "Non-Fiction", "History"],
+    favoriteGenres: [
+      "Sci-Fi",
+      "Computer Science",
+      "Philosophy",
+      "Non-Fiction",
+      "History",
+    ],
     readBooks: [],
-    notes: "I am seeking an engaging book with good characterization and am not picky about the genre. Do not recommend sequels unless that series appears in the goodreads history."
+    readingHistory: [],
+    notes:
+      "I am seeking an engaging book with good characterization and am not picky about the genre. Do not recommend sequels unless that series appears in the goodreads history.",
   });
 
   const [activeTab, setActiveTab] = useState<"camera" | "upload">("camera");
   const [uploadedImage, setUploadedImage] = useState<string | null>(null);
   const [cameraActive, setCameraActive] = useState<boolean>(false);
-  
+
   const [isScanning, setIsScanning] = useState<boolean>(false);
   const [scanTerminalLogs, setScanTerminalLogs] = useState<string[]>([]);
   const [scanError, setScanError] = useState<string | null>(null);
   const [currentResult, setCurrentResult] = useState<Book[] | null>(null);
+  const [currentScanMeta, setCurrentScanMeta] =
+    useState<ScanResponseMeta | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>("");
-  const [filterMode, setFilterMode] = useState<"all" | "recommended" | "read">("all");
-  const [showPreferencesDrawer, setShowPreferencesDrawer] = useState<boolean>(false);
+  const [filterMode, setFilterMode] = useState<"all" | "recommended" | "read">(
+    "all"
+  );
+  const [showPreferencesDrawer, setShowPreferencesDrawer] =
+    useState<boolean>(false);
   const [scanHistory, setScanHistory] = useState<ScanHistoryItem[]>([]);
-  
+
   // Custom inputs for settings drawer
   const [newBookRead, setNewBookRead] = useState<string>("");
+  const [newBookAuthor, setNewBookAuthor] = useState<string>("");
   const [newGenre, setNewGenre] = useState<string>("");
   const [notesInput, setNotesInput] = useState<string>(preferences.notes);
 
-  // Goodreads Sync States
+  // Goodreads Sync & CSV Import States
   const [isSyncingGoodreads, setIsSyncingGoodreads] = useState<boolean>(false);
-  const [goodreadsSyncError, setGoodreadsSyncError] = useState<string | null>(null);
-  const [goodreadsSyncSuccess, setGoodreadsSyncSuccess] = useState<boolean>(false);
+  const [goodreadsSyncFeedback, setGoodreadsSyncFeedback] =
+    useState<GoodreadsSyncFeedback | null>(null);
+  const [csvImportStatus, setCsvImportStatus] = useState<{
+    type: "success" | "error";
+    message: string;
+  } | null>(null);
 
-  // Camera ref
+  // Refs
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const csvFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // --- PERSISTENCE ---
+  // --- PERSISTENCE & MIGRATION ---
   useEffect(() => {
     const savedPrefs = localStorage.getItem("bookshelf_prefs");
     const savedHistory = localStorage.getItem("bookshelf_history");
+
     if (savedPrefs) {
       try {
-        setPreferences(JSON.parse(savedPrefs));
+        const rawParsed = JSON.parse(savedPrefs);
+        const { preferences: migrated, didMigrate } =
+          migrateStoredPreferences(rawParsed);
+        setPreferences(migrated);
+        setNotesInput(migrated.notes);
+        if (didMigrate) {
+          try {
+            localStorage.setItem("bookshelf_prefs", JSON.stringify(migrated));
+          } catch (storageErr) {
+            console.warn(
+              "Unable to persist migrated preferences to localStorage:",
+              storageErr
+            );
+          }
+        }
       } catch (e) {
         console.error("Error parsing preferences", e);
       }
     } else {
-      // Trigger auto-sync for default profile on first load
-      syncGoodreadsBooks("81796531-joel-sinofsky");
+      // Trigger initial sync for default profile when no saved preferences exist yet
+      void syncGoodreadsBooks("81796531-joel-sinofsky");
     }
+
     if (savedHistory) {
       try {
         const parsed = JSON.parse(savedHistory);
@@ -95,9 +139,15 @@ export default function App() {
           setScanHistory(sanitized);
           if (hadLegacyImages) {
             try {
-              localStorage.setItem("bookshelf_history", JSON.stringify(sanitized));
+              localStorage.setItem(
+                "bookshelf_history",
+                JSON.stringify(sanitized)
+              );
             } catch (storageErr) {
-              console.warn("Unable to migrate legacy scan history in localStorage:", storageErr);
+              console.warn(
+                "Unable to migrate legacy scan history in localStorage:",
+                storageErr
+              );
             }
           }
         }
@@ -108,21 +158,27 @@ export default function App() {
   }, []);
 
   const savePreferences = (updatedPrefs: ReadingPreferences) => {
-    setPreferences(updatedPrefs);
+    const normalizedPrefs: ReadingPreferences = {
+      ...updatedPrefs,
+      readBooks: deriveLegacyReadBooksStrings(updatedPrefs.readingHistory),
+    };
+    setPreferences(normalizedPrefs);
     try {
-      localStorage.setItem("bookshelf_prefs", JSON.stringify(updatedPrefs));
+      localStorage.setItem("bookshelf_prefs", JSON.stringify(normalizedPrefs));
     } catch (err) {
       console.warn("Unable to save preferences to localStorage:", err);
     }
   };
 
   const saveHistory = (updatedHistory: ScanHistoryItem[]) => {
-    const sanitized: ScanHistoryItem[] = updatedHistory.map(({ id, timestamp, books, notes }) => ({
-      id,
-      timestamp,
-      books,
-      notes,
-    }));
+    const sanitized: ScanHistoryItem[] = updatedHistory.map(
+      ({ id, timestamp, books, notes }) => ({
+        id,
+        timestamp,
+        books,
+        notes,
+      })
+    );
     setScanHistory(sanitized);
 
     let listToStore = sanitized;
@@ -145,81 +201,238 @@ export default function App() {
     }
   };
 
-  const syncGoodreadsBooks = async (userId: string) => {
-    if (!userId.trim()) return;
+  // --- GOODREADS MULTI-PAGE SYNC (ZERO HARDCODED FALLBACKS) ---
+  const syncGoodreadsBooks = async (userIdOrUrl: string) => {
+    const trimmed = userIdOrUrl.trim();
+    if (!trimmed) {
+      setGoodreadsSyncFeedback({
+        status: "failed",
+        statusLabel: "Failed synchronization",
+        booksImported: 0,
+        pagesRetrieved: 0,
+        message: "Please enter a Goodreads profile ID or URL first.",
+      });
+      return;
+    }
+
     setIsSyncingGoodreads(true);
-    setGoodreadsSyncError(null);
-    setGoodreadsSyncSuccess(false);
+    setGoodreadsSyncFeedback(null);
+
     try {
-      const response = await fetch(`/api/goodreads-books?userId=${encodeURIComponent(userId)}`);
-      if (!response.ok) {
-        throw new Error("Failed to connect to Goodreads sync server.");
+      const response = await fetch(
+        `/api/goodreads-books?userId=${encodeURIComponent(trimmed)}`
+      );
+      const data = await response.json().catch(() => null);
+
+      if (!data || typeof data.status !== "string") {
+        throw new Error("Unexpected response from Goodreads sync endpoint.");
       }
-      const data = await response.json();
-      if (data.books) {
+
+      const feedback: GoodreadsSyncFeedback = {
+        status: data.status,
+        statusLabel: data.statusLabel || "Failed synchronization",
+        booksImported: Number(data.booksImported ?? 0),
+        pagesRetrieved: Number(data.pagesRetrieved ?? 0),
+        message:
+          data.message ||
+          (response.ok
+            ? "Goodreads synchronization finished."
+            : "Goodreads synchronization failed."),
+      };
+
+      setGoodreadsSyncFeedback(feedback);
+
+      // Only merge books when sync actually retrieved books ("success" or "partial").
+      // Never overwrite existing valid reading history on "failed" or "empty" syncs!
+      if (
+        (data.status === "success" || data.status === "partial") &&
+        Array.isArray(data.books) &&
+        data.books.length > 0
+      ) {
         setPreferences((prev) => {
-          const updated = {
+          const mergedHistory = mergeGoodreadsSyncIntoHistory({
+            existingHistory: prev.readingHistory,
+            incomingBooks: data.books as StructuredReadingBook[],
+            syncStatus: data.status,
+          });
+          const updated: ReadingPreferences = {
             ...prev,
-            readBooks: data.books
+            goodreadsUserId: data.normalizedUserId || prev.goodreadsUserId,
+            readingHistory: mergedHistory,
+            readBooks: deriveLegacyReadBooksStrings(mergedHistory),
           };
           try {
             localStorage.setItem("bookshelf_prefs", JSON.stringify(updated));
           } catch (storageErr) {
-            console.warn("Unable to persist Goodreads books to localStorage:", storageErr);
+            console.warn(
+              "Unable to persist Goodreads books to localStorage:",
+              storageErr
+            );
           }
           return updated;
         });
-        setGoodreadsSyncSuccess(true);
-        setTimeout(() => setGoodreadsSyncSuccess(false), 3000);
+      } else if (data.normalizedUserId) {
+        // Normalize URL input into clean profile ID without overwriting reading history
+        setPreferences((prev) => {
+          if (prev.goodreadsUserId === data.normalizedUserId) return prev;
+          const updated = { ...prev, goodreadsUserId: data.normalizedUserId };
+          try {
+            localStorage.setItem("bookshelf_prefs", JSON.stringify(updated));
+          } catch {
+            // ignore storage errors
+          }
+          return updated;
+        });
       }
     } catch (err: any) {
-      console.error(err);
-      setGoodreadsSyncError(err.message || "An error occurred during sync.");
+      console.error("Goodreads sync error:", err);
+      setGoodreadsSyncFeedback({
+        status: "failed",
+        statusLabel: "Failed synchronization",
+        booksImported: 0,
+        pagesRetrieved: 0,
+        message:
+          err?.message ||
+          "Could not synchronize with Goodreads. Existing reading history was preserved.",
+      });
     } finally {
       setIsSyncingGoodreads(false);
     }
   };
 
-  // --- SVG TO JPEG BASE64 CONVERTER ---
-  const convertPresetSvgToPngBase64 = (svgString: string): Promise<string> => {
-    return new Promise((resolve, reject) => {
-      const svgDataUrl = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svgString);
-      const img = new Image();
-      img.onload = () => {
-        const canvas = document.createElement("canvas");
-        // Scale it up for high-resolution OCR
-        canvas.width = 800;
-        canvas.height = 440;
-        const ctx = canvas.getContext("2d");
-        if (ctx) {
-          ctx.fillStyle = "#0f172a";
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-          resolve(canvas.toDataURL("image/jpeg", 0.9));
-        } else {
-          reject(new Error("Could not get canvas context"));
+  // --- LOCAL GOODREADS CSV IMPORT ---
+  const handleGoodreadsCsvUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    setCsvImportStatus(null);
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const csvText = typeof reader.result === "string" ? reader.result : "";
+        const summary = parseGoodreadsCsv(csvText);
+
+        setPreferences((prev) => {
+          const mergedHistory = mergeGoodreadsCsvIntoHistory({
+            existingHistory: prev.readingHistory,
+            csvEntries: summary.entries,
+          });
+          const updated: ReadingPreferences = {
+            ...prev,
+            readingHistory: mergedHistory,
+            readBooks: deriveLegacyReadBooksStrings(mergedHistory),
+          };
+          try {
+            localStorage.setItem("bookshelf_prefs", JSON.stringify(updated));
+          } catch (storageErr) {
+            console.warn(
+              "Unable to save CSV reading history to localStorage:",
+              storageErr
+            );
+          }
+          return updated;
+        });
+
+        const parts = [`${summary.readCount} read`];
+        if (summary.toReadCount > 0) {
+          parts.push(`${summary.toReadCount} to-read`);
         }
+        if (summary.currentlyReadingCount > 0) {
+          parts.push(`${summary.currentlyReadingCount} currently-reading`);
+        }
+
+        setCsvImportStatus({
+          type: "success",
+          message: `Imported ${summary.entries.length} books from CSV (${parts.join(
+            ", "
+          )}). Manual books preserved.`,
+        });
+      } catch (err: any) {
+        setCsvImportStatus({
+          type: "error",
+          message:
+            err?.message ||
+            "Unable to parse Goodreads CSV file. Please export a standard Goodreads library CSV.",
+        });
+      } finally {
+        if (csvFileInputRef.current) {
+          csvFileInputRef.current.value = "";
+        }
+      }
+    };
+    reader.onerror = () => {
+      setCsvImportStatus({
+        type: "error",
+        message: "Failed to read the selected CSV file.",
+      });
+    };
+    reader.readAsText(file);
+  };
+
+  // --- MANUAL READING HISTORY MANAGEMENT ---
+  const handleAddManualReadBook = () => {
+    const trimmedTitle = newBookRead.trim();
+    const trimmedAuthor = newBookAuthor.trim();
+    if (!trimmedTitle) return;
+
+    const alreadyExists = preferences.readingHistory.some(
+      (entry) =>
+        entry.shelf === "read" &&
+        entry.title.toLowerCase() === trimmedTitle.toLowerCase() &&
+        (!trimmedAuthor ||
+          !entry.author ||
+          entry.author.toLowerCase() === trimmedAuthor.toLowerCase())
+    );
+
+    if (!alreadyExists) {
+      const manualEntry: StructuredReadingBook = {
+        title: trimmedTitle,
+        author: trimmedAuthor || undefined,
+        shelf: "read",
+        source: "manual",
       };
-      img.onerror = (err) => {
-        reject(err);
-      };
-      img.src = svgDataUrl;
+      savePreferences({
+        ...preferences,
+        readingHistory: [manualEntry, ...preferences.readingHistory],
+      });
+    }
+
+    setNewBookRead("");
+    setNewBookAuthor("");
+  };
+
+  const handleRemoveReadingEntry = (targetIndexInReadList: number) => {
+    const readEntries = preferences.readingHistory.filter(
+      (item) => item.shelf === "read"
+    );
+    const target = readEntries[targetIndexInReadList];
+    if (!target) return;
+
+    const updatedHistory = preferences.readingHistory.filter(
+      (item) => item !== target
+    );
+    savePreferences({
+      ...preferences,
+      readingHistory: updatedHistory,
     });
   };
 
   // --- CAMERA MANAGEMENT ---
   const startCamera = async () => {
     try {
+      setScanError(null);
       setCameraActive(true);
-      const stream = await navigator.mediaDevices.getUserMedia({ 
-        video: { facingMode: "environment" } 
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "environment" },
       });
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
       }
     } catch (err) {
       console.error("Error accessing camera:", err);
-      alert("Unable to access camera. Please upload an image instead or use preset bookshelves.");
+      setScanError(
+        "Unable to access camera. Please check camera permissions or switch to the Upload Image tab."
+      );
       setCameraActive(false);
     }
   };
@@ -237,12 +450,13 @@ export default function App() {
     if (videoRef.current && canvasRef.current) {
       const video = videoRef.current;
       const canvas = canvasRef.current;
-      canvas.width = video.videoWidth || 640;
-      canvas.height = video.videoHeight || 480;
+      canvas.width = video.videoWidth || 1280;
+      canvas.height = video.videoHeight || 720;
       const ctx = canvas.getContext("2d");
       if (ctx) {
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        const dataUrl = canvas.toDataURL("image/jpeg");
+        // High JPEG quality preserves small spine typography for Stage 1 & Stage 2 OCR
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.95);
         setUploadedImage(dataUrl);
         setScanError(null);
         stopCamera();
@@ -263,54 +477,44 @@ export default function App() {
     }
   };
 
-  // --- TERMINAL LOG ANIMATION ---
-  const addTerminalLog = (log: string, delay: number): Promise<void> => {
-    return new Promise((resolve) => {
-      setTimeout(() => {
-        setScanTerminalLogs((prev) => [...prev, log]);
-        resolve();
-      }, delay);
-    });
+  const appendProgressLog = (message: string) => {
+    setScanTerminalLogs((prev) => [...prev, message]);
   };
 
-  // --- SCAN TRIGGER ---
+  // --- IMMEDIATE MULTI-STAGE SCAN TRIGGER (ZERO ARTIFICIAL DELAYS) ---
   const handleScan = async () => {
+    if (!uploadedImage) {
+      setScanError(
+        "No image available to scan. Please take a photo with the Live Camera or upload a bookshelf image first."
+      );
+      return;
+    }
+
     setIsScanning(true);
-    setScanTerminalLogs([]);
+    setScanTerminalLogs([
+      "Submitting full-resolution bookshelf photo to multi-stage scanner...",
+    ]);
     setScanError(null);
     setCurrentResult(null);
+    setCurrentScanMeta(null);
 
-    let base64Image = "";
-    
     try {
-      // Step 1: Prep Image
-      await addTerminalLog("⚡ Initializing digital bookshelf scanner core...", 0);
-      
-      if (!uploadedImage) {
-        throw new Error("No image available to scan. Please take a photo with the Live Camera or upload an image first.");
-      }
-      await addTerminalLog("📸 Preparing custom uploaded bookshelf image...", 600);
-      base64Image = uploadedImage;
-
-      await addTerminalLog("📡 Connecting to Gemini-3.5 cognitive OCR vision server...", 800);
-      await addTerminalLog(`🧬 Packing preferences (User ID: ${preferences.goodreadsUserId}, Genres: [${preferences.favoriteGenres.join(", ")}])...`, 700);
-      await addTerminalLog("🔍 Transcribing book spine typography, detecting individual authors...", 900);
-      await addTerminalLog("🧠 Matching shelf contents with Goodreads read history & today's target...", 1000);
-
-      // Call Express API
       const response = await fetch("/api/scan-bookshelf", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          Accept: "text/event-stream",
         },
         body: JSON.stringify({
-          image: base64Image,
+          image: uploadedImage,
+          stream: true,
           preferences: {
             goodreadsUserId: preferences.goodreadsUserId,
             favoriteGenres: preferences.favoriteGenres,
             readBooks: preferences.readBooks,
+            readingHistory: preferences.readingHistory,
             notes: preferences.notes,
-          }
+          },
         }),
       });
 
@@ -319,47 +523,120 @@ export default function App() {
         throw new Error(errData.error || "Failed to scan bookshelf.");
       }
 
-      const data = await response.json();
-      
-      await addTerminalLog("✨ Cross-referencing complete! Structuring recommendations...", 500);
-      
-      if (data.books && Array.isArray(data.books)) {
-        setCurrentResult(data.books);
-        
-        // Persist lightweight scan results without storing image payloads
-        const historyItem: ScanHistoryItem = {
-          id: Date.now().toString(),
-          timestamp: Date.now(),
-          books: data.books,
-          notes: preferences.notes
-        };
-        const updatedHistory = [historyItem, ...scanHistory].slice(0, 10); // Keep last 10
-        saveHistory(updatedHistory);
+      const contentType = response.headers.get("content-type") || "";
+      let finalBooks: Book[] | null = null;
+      let finalMeta: ScanResponseMeta | null = null;
+
+      if (contentType.includes("text/event-stream") && response.body) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const eventBlocks = buffer.split("\n\n");
+          buffer = eventBlocks.pop() || "";
+
+          for (const block of eventBlocks) {
+            const lines = block.split("\n");
+            for (const line of lines) {
+              if (!line.startsWith("data:")) continue;
+              const jsonPayload = line.slice(5).trim();
+              if (!jsonPayload) continue;
+
+              let event: any;
+              try {
+                event = JSON.parse(jsonPayload);
+              } catch {
+                continue;
+              }
+
+              if (event.type === "progress" && typeof event.message === "string") {
+                appendProgressLog(event.message);
+              } else if (event.type === "complete") {
+                finalBooks = Array.isArray(event.books) ? event.books : [];
+                finalMeta = event.meta || null;
+              } else if (event.type === "error") {
+                throw new Error(
+                  event.error || "An error occurred during bookshelf scanning."
+                );
+              }
+            }
+          }
+        }
       } else {
+        const data = await response.json();
+        if (data.error) {
+          throw new Error(data.error);
+        }
+        finalBooks = Array.isArray(data.books) ? data.books : null;
+        finalMeta = data.meta || null;
+      }
+
+      if (!finalBooks) {
         throw new Error("Invalid response format received from scanning engine.");
       }
 
+      appendProgressLog(
+        `✨ Scan finalized: ${finalBooks.length} ${
+          finalBooks.length === 1 ? "book" : "books"
+        } identified and matched.`
+      );
+
+      setCurrentResult(finalBooks);
+      setCurrentScanMeta(finalMeta);
+
+      // Persist lightweight scan results without storing image payloads
+      const historyItem: ScanHistoryItem = {
+        id: Date.now().toString(),
+        timestamp: Date.now(),
+        books: finalBooks,
+        notes: preferences.notes,
+      };
+      const updatedHistory = [historyItem, ...scanHistory].slice(0, 10);
+      saveHistory(updatedHistory);
     } catch (err: any) {
       console.error(err);
-      const message = err?.message || "An error occurred while scanning. Please try again.";
-      await addTerminalLog(`❌ SCANNER ERROR: ${message}`, 500);
+      const message =
+        err?.message || "An error occurred while scanning. Please try again.";
+      appendProgressLog(`❌ SCANNER ERROR: ${message}`);
       setScanError(message);
     } finally {
       setIsScanning(false);
     }
   };
 
-  // --- FILTERED BOOKS ---
+  // --- DERIVED READING COUNTS & FILTERED BOOKS ---
+  const completedReadEntries = preferences.readingHistory.filter(
+    (entry) => entry.shelf === "read"
+  );
+  const toReadEntriesCount = preferences.readingHistory.filter(
+    (entry) => entry.shelf === "to-read"
+  ).length;
+  const currentlyReadingCount = preferences.readingHistory.filter(
+    (entry) => entry.shelf === "currently-reading"
+  ).length;
+
   const filteredBooks = currentResult
     ? currentResult.filter((b) => {
-        const matchesSearch = 
+        const matchesSearch =
           b.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
           b.author.toLowerCase().includes(searchQuery.toLowerCase()) ||
           b.genre.toLowerCase().includes(searchQuery.toLowerCase());
-        
+
         if (!matchesSearch) return false;
-        
-        if (filterMode === "recommended") return b.recommendationScore >= 7 && !b.alreadyRead;
+
+        if (filterMode === "recommended") {
+          return (
+            !b.alreadyRead &&
+            ((b.recommendationAvailable !== false &&
+              b.recommendationScore >= 7) ||
+              Boolean(b.onToReadList))
+          );
+        }
         if (filterMode === "read") return b.alreadyRead;
         return true;
       })
@@ -367,17 +644,23 @@ export default function App() {
 
   const topRecommendedBook = currentResult
     ? [...currentResult]
-        .filter(b => !b.alreadyRead)
-        .sort((a, b) => b.recommendationScore - a.recommendationScore)[0]
+        .filter(
+          (b) =>
+            !b.alreadyRead &&
+            (b.recommendationAvailable !== false || Boolean(b.onToReadList))
+        )
+        .sort((a, b) => b.recommendationScore - a.recommendationScore)[0] ??
+      null
     : null;
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 font-sans selection:bg-indigo-500 selection:text-white">
-      
+      {/* Offscreen canvas used for live camera photo capture */}
+      <canvas ref={canvasRef} className="hidden" />
+
       {/* HEADER NAVBAR */}
       <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur-md sticky top-0 z-40 px-6 py-4">
         <div className="max-w-7xl mx-auto flex flex-col md:flex-row items-center justify-between gap-4">
-          
           {/* Logo & Title */}
           <div className="flex items-center gap-3">
             <div className="p-2.5 bg-gradient-to-tr from-indigo-600 to-sky-500 rounded-xl shadow-lg shadow-indigo-500/20">
@@ -385,27 +668,43 @@ export default function App() {
             </div>
             <div>
               <h1 className="text-xl font-bold tracking-tight text-white flex items-center gap-2">
-                Bookshelf Scanner <span className="text-xs bg-indigo-500/20 text-indigo-400 px-2 py-0.5 rounded-full font-medium border border-indigo-500/30">Goodreads Matcher</span>
+                Bookshelf Scanner{" "}
+                <span className="text-xs bg-indigo-500/20 text-indigo-400 px-2 py-0.5 rounded-full font-medium border border-indigo-500/30">
+                  Goodreads Matcher
+                </span>
               </h1>
-              <p className="text-xs text-slate-400">Identify bookshelf contents and recommend perfect reads customized for you.</p>
+              <p className="text-xs text-slate-400">
+                Identify bookshelf contents and recommend perfect reads
+                customized for you.
+              </p>
             </div>
           </div>
 
           {/* User profile connection badge */}
           <div className="flex items-center gap-3 bg-slate-800/80 border border-slate-700/60 px-4 py-2 rounded-xl">
             <div className="w-8 h-8 rounded-full bg-gradient-to-tr from-emerald-500 to-teal-400 flex items-center justify-center text-xs font-bold text-slate-900 shadow">
-              {preferences.goodreadsUserId ? preferences.goodreadsUserId.substring(0, 2).toUpperCase() : "JS"}
+              {preferences.goodreadsUserId
+                ? preferences.goodreadsUserId.substring(0, 2).toUpperCase()
+                : "GR"}
             </div>
             <div className="text-left">
               <div className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                Goodreads Connected
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    completedReadEntries.length > 0
+                      ? "bg-emerald-500 animate-pulse"
+                      : "bg-amber-400"
+                  }`}
+                ></span>
+                {completedReadEntries.length > 0
+                  ? `${completedReadEntries.length} Read Books Loaded`
+                  : "Profile Configured"}
               </div>
-              <div className="text-[10px] text-slate-400 font-mono truncate max-w-[150px]">
-                {preferences.goodreadsUserId}
+              <div className="text-[10px] text-slate-400 font-mono truncate max-w-[165px]">
+                {preferences.goodreadsUserId || "No Goodreads ID set"}
               </div>
             </div>
-            <button 
+            <button
               onClick={() => {
                 setNotesInput(preferences.notes);
                 setShowPreferencesDrawer(true);
@@ -417,26 +716,37 @@ export default function App() {
               <Settings className="w-4 h-4" />
             </button>
           </div>
-
         </div>
       </header>
 
       {/* CORE WORKSPACE */}
       <main className="max-w-7xl mx-auto px-4 md:px-6 py-8">
-        
         {/* Preference quick view panel */}
         <div className="mb-8 p-4 bg-slate-900/40 border border-slate-800/80 rounded-2xl flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
           <div className="space-y-1">
-            <span className="text-[10px] uppercase font-bold tracking-wider text-indigo-400">Active Preference Filter</span>
+            <span className="text-[10px] uppercase font-bold tracking-wider text-indigo-400">
+              Active Preference Filter
+            </span>
             <p className="text-sm text-slate-300 font-medium">
-              &ldquo;{preferences.notes || "No special target specified. Matching generic genre list."}&rdquo;
+              &ldquo;
+              {preferences.notes ||
+                "No special target specified. Matching generic genre list."}
+              &rdquo;
             </p>
             <div className="flex flex-wrap gap-1.5 pt-1.5">
               {preferences.favoriteGenres.map((g) => (
-                <span key={g} className="text-[10px] bg-indigo-500/10 text-indigo-300 px-2 py-0.5 rounded-md border border-indigo-500/20">
+                <span
+                  key={g}
+                  className="text-[10px] bg-indigo-500/10 text-indigo-300 px-2 py-0.5 rounded-md border border-indigo-500/20"
+                >
                   {g}
                 </span>
               ))}
+              {toReadEntriesCount > 0 && (
+                <span className="text-[10px] bg-sky-500/10 text-sky-300 px-2 py-0.5 rounded-md border border-sky-500/20">
+                  {toReadEntriesCount} To-Read Boosted
+                </span>
+              )}
             </div>
           </div>
           <button
@@ -453,18 +763,19 @@ export default function App() {
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-          
           {/* LEFT SIDE: SCANNER / CAMERA */}
           <section className="lg:col-span-5 space-y-6">
             <div className="bg-slate-900 border border-slate-800 rounded-2xl shadow-xl overflow-hidden">
-              
               {/* Scan Mode Tabs */}
               <div className="flex border-b border-slate-800 p-1 bg-slate-950/60">
                 <button
-                  onClick={() => { setActiveTab("camera"); startCamera(); }}
+                  onClick={() => {
+                    setActiveTab("camera");
+                    void startCamera();
+                  }}
                   className={`flex-1 py-2.5 text-xs font-semibold rounded-lg flex items-center justify-center gap-2 transition-all ${
-                    activeTab === "camera" 
-                      ? "bg-slate-800 text-white shadow-sm" 
+                    activeTab === "camera"
+                      ? "bg-slate-800 text-white shadow-sm"
                       : "text-slate-400 hover:text-slate-200 hover:bg-slate-900/40"
                   }`}
                   id="tab-camera"
@@ -473,10 +784,13 @@ export default function App() {
                   Live Camera
                 </button>
                 <button
-                  onClick={() => { stopCamera(); setActiveTab("upload"); }}
+                  onClick={() => {
+                    stopCamera();
+                    setActiveTab("upload");
+                  }}
                   className={`flex-1 py-2.5 text-xs font-semibold rounded-lg flex items-center justify-center gap-2 transition-all ${
-                    activeTab === "upload" 
-                      ? "bg-slate-800 text-white shadow-sm" 
+                    activeTab === "upload"
+                      ? "bg-slate-800 text-white shadow-sm"
                       : "text-slate-400 hover:text-slate-200 hover:bg-slate-900/40"
                   }`}
                   id="tab-upload"
@@ -488,16 +802,15 @@ export default function App() {
 
               {/* Viewport Content */}
               <div className="p-6">
-                
                 {/* 1. CAMERA VIEW */}
                 {activeTab === "camera" && (
                   <div className="space-y-4">
                     {cameraActive ? (
                       <div className="aspect-video w-full bg-black rounded-xl border border-slate-800 overflow-hidden relative shadow-inner">
-                        <video 
-                          ref={videoRef} 
-                          autoPlay 
-                          playsInline 
+                        <video
+                          ref={videoRef}
+                          autoPlay
+                          playsInline
                           className="w-full h-full object-cover"
                         />
                         {/* Lens Target HUD */}
@@ -514,11 +827,15 @@ export default function App() {
                       <div className="aspect-video w-full bg-slate-950 rounded-xl border border-slate-800 flex flex-col items-center justify-center text-center p-6 gap-3">
                         <Camera className="w-10 h-10 text-slate-600" />
                         <div>
-                          <p className="text-sm font-semibold text-slate-300">Camera Feed Offline</p>
-                          <p className="text-xs text-slate-500 mt-1">Please active camera to capture a physical bookshelf</p>
+                          <p className="text-sm font-semibold text-slate-300">
+                            Camera Feed Offline
+                          </p>
+                          <p className="text-xs text-slate-500 mt-1">
+                            Activate your camera to capture a physical bookshelf
+                          </p>
                         </div>
                         <button
-                          onClick={startCamera}
+                          onClick={() => void startCamera()}
                           className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-semibold transition-all shadow-md shadow-indigo-600/15"
                           id="btn-start-camera"
                         >
@@ -549,11 +866,20 @@ export default function App() {
 
                     {uploadedImage && !cameraActive && (
                       <div className="space-y-2">
-                        <span className="text-xs font-semibold text-slate-400 block">Snapshot Preview:</span>
+                        <span className="text-xs font-semibold text-slate-400 block">
+                          Snapshot Preview:
+                        </span>
                         <div className="aspect-video w-full bg-slate-950 rounded-xl border border-slate-800 overflow-hidden relative">
-                          <img src={uploadedImage} alt="Snapshot" className="w-full h-full object-cover" />
+                          <img
+                            src={uploadedImage}
+                            alt="Snapshot"
+                            className="w-full h-full object-cover"
+                          />
                           <button
-                            onClick={() => { setUploadedImage(null); setScanError(null); }}
+                            onClick={() => {
+                              setUploadedImage(null);
+                              setScanError(null);
+                            }}
                             className="absolute top-2 right-2 bg-slate-900/90 text-red-400 hover:text-red-300 p-1.5 rounded-lg border border-slate-800"
                             id="btn-clear-snapshot"
                           >
@@ -565,7 +891,7 @@ export default function App() {
                   </div>
                 )}
 
-                {/* 3. UPLOAD VIEW */}
+                {/* 2. UPLOAD VIEW */}
                 {activeTab === "upload" && (
                   <div className="space-y-4">
                     {!uploadedImage ? (
@@ -581,8 +907,12 @@ export default function App() {
                             <Upload className="w-8 h-8 text-slate-400 group-hover:text-indigo-400" />
                           </div>
                           <div>
-                            <p className="text-sm font-semibold text-slate-300">Drag &amp; drop bookshelf image</p>
-                            <p className="text-xs text-slate-500 mt-1">Supports JPEG, PNG, WEBP (up to 20MB)</p>
+                            <p className="text-sm font-semibold text-slate-300">
+                              Drag &amp; drop bookshelf image
+                            </p>
+                            <p className="text-xs text-slate-500 mt-1">
+                              Supports JPEG, PNG, WEBP (up to 20MB)
+                            </p>
                           </div>
                           <span className="mt-2 text-xs bg-slate-800 text-slate-300 px-3 py-1.5 rounded-lg font-medium group-hover:bg-indigo-600 group-hover:text-white transition-all">
                             Select File
@@ -592,9 +922,16 @@ export default function App() {
                     ) : (
                       <div className="space-y-2">
                         <div className="aspect-video w-full bg-slate-950 rounded-xl border border-slate-800 overflow-hidden relative">
-                          <img src={uploadedImage} alt="Uploaded source" className="w-full h-full object-cover" />
+                          <img
+                            src={uploadedImage}
+                            alt="Uploaded source"
+                            className="w-full h-full object-cover"
+                          />
                           <button
-                            onClick={() => { setUploadedImage(null); setScanError(null); }}
+                            onClick={() => {
+                              setUploadedImage(null);
+                              setScanError(null);
+                            }}
                             className="absolute top-2 right-2 bg-slate-900/90 text-red-400 hover:text-red-300 p-1.5 rounded-lg border border-slate-800"
                             id="btn-clear-upload"
                           >
@@ -605,6 +942,7 @@ export default function App() {
                     )}
                   </div>
                 )}
+
                 {/* Main Scanning Call-to-action Button */}
                 <div className="mt-6 border-t border-slate-800/60 pt-6">
                   <button
@@ -639,7 +977,9 @@ export default function App() {
                       >
                         <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
                         <div className="flex-1 min-w-0">
-                          <p className="text-xs font-bold text-red-300">Scanning Failed</p>
+                          <p className="text-xs font-bold text-red-300">
+                            Scanning Failed
+                          </p>
                           <p className="text-xs text-red-200/90 mt-0.5 break-words leading-relaxed">
                             {scanError}
                           </p>
@@ -657,12 +997,10 @@ export default function App() {
                     )}
                   </AnimatePresence>
                 </div>
-
               </div>
-
             </div>
 
-            {/* SCANNING PROGRESS TERMINAL HUD */}
+            {/* LIVE STREAMED SCANNING PROGRESS HUD */}
             <AnimatePresence>
               {(isScanning || scanTerminalLogs.length > 0) && (
                 <motion.div
@@ -673,16 +1011,33 @@ export default function App() {
                 >
                   <div className="flex items-center justify-between border-b border-slate-800 pb-3 mb-3">
                     <div className="flex items-center gap-2">
-                      <span className="w-2.5 h-2.5 rounded-full bg-amber-500 animate-pulse"></span>
-                      <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">Cognitive Engine Output</span>
+                      <span
+                        className={`w-2.5 h-2.5 rounded-full ${
+                          isScanning
+                            ? "bg-amber-500 animate-pulse"
+                            : "bg-emerald-500"
+                        }`}
+                      ></span>
+                      <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">
+                        Live Scanner Pipeline
+                      </span>
                     </div>
                     <span className="text-[9px] text-indigo-400 bg-indigo-500/10 border border-indigo-500/20 px-2 py-0.5 rounded">
-                      {isScanning ? "Processing..." : "Complete"}
+                      {isScanning ? "Active" : "Complete"}
                     </span>
                   </div>
-                  <div className="space-y-1.5 max-h-[160px] overflow-y-auto custom-scrollbar leading-relaxed">
+                  <div className="space-y-1.5 max-h-[180px] overflow-y-auto custom-scrollbar leading-relaxed">
                     {scanTerminalLogs.map((log, idx) => (
-                      <div key={idx} className={`text-left ${log.startsWith("❌") ? "text-red-400" : log.startsWith("✨") ? "text-emerald-400" : "text-slate-300"}`}>
+                      <div
+                        key={idx}
+                        className={`text-left ${
+                          log.startsWith("❌")
+                            ? "text-red-400"
+                            : log.startsWith("✨")
+                            ? "text-emerald-400"
+                            : "text-slate-300"
+                        }`}
+                      >
                         <span className="text-slate-500 mr-1.5">&gt;</span>
                         {log}
                       </div>
@@ -690,19 +1045,17 @@ export default function App() {
                     {isScanning && (
                       <div className="text-indigo-400 animate-pulse text-left">
                         <span className="text-slate-500 mr-1.5">&gt;</span>
-                        Synthesizing OCR text matrices...
+                        Awaiting current pipeline stage response...
                       </div>
                     )}
                   </div>
                 </motion.div>
               )}
             </AnimatePresence>
-
           </section>
 
           {/* RIGHT SIDE: SCANNED RESULTS & RECOMMENDATIONS */}
           <section className="lg:col-span-7 space-y-6">
-            
             {/* INITIAL EMPTY STATE */}
             {!currentResult && !isScanning && (
               <div className="bg-slate-900 border border-slate-800 rounded-3xl p-10 text-center flex flex-col items-center justify-center gap-6 shadow-xl py-16">
@@ -710,30 +1063,54 @@ export default function App() {
                   <BookIcon className="w-8 h-8" />
                 </div>
                 <div className="max-w-md space-y-2">
-                  <h3 className="text-lg font-bold text-white">No Books Analyzed Yet</h3>
+                  <h3 className="text-lg font-bold text-white">
+                    No Books Analyzed Yet
+                  </h3>
                   <p className="text-sm text-slate-400 leading-relaxed">
-                    Snap a photo of a physical bookshelf or upload an image. Our Gemini OCR system will transcribe titles and recommend books tailored to <strong>{preferences.goodreadsUserId}</strong>.
+                    Snap a photo of a physical bookshelf or upload an image. Our
+                    multi-stage vision pipeline will transcribe every visible
+                    spine and score recommendations tailored to{" "}
+                    <strong>
+                      {preferences.goodreadsUserId || "your reading profile"}
+                    </strong>
+                    .
                   </p>
                 </div>
-                
+
                 {/* Visual guidance cards */}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 w-full max-w-lg mt-4 text-left">
                   <div className="bg-slate-950/40 p-4 rounded-xl border border-slate-800/60">
-                    <span className="text-xs font-bold text-indigo-400 block mb-1">Step 1</span>
-                    <p className="text-[11px] text-slate-400 leading-normal">Load your Goodreads profile or reading favorites in preferences.</p>
+                    <span className="text-xs font-bold text-indigo-400 block mb-1">
+                      Step 1
+                    </span>
+                    <p className="text-[11px] text-slate-400 leading-normal">
+                      Sync your Goodreads profile or import a Goodreads CSV in
+                      preferences.
+                    </p>
                   </div>
                   <div className="bg-slate-950/40 p-4 rounded-xl border border-slate-800/60">
-                    <span className="text-xs font-bold text-indigo-400 block mb-1">Step 2</span>
-                    <p className="text-[11px] text-slate-400 leading-normal">Snap a picture of a crowded bookstore bookshelf or shelf.</p>
+                    <span className="text-xs font-bold text-indigo-400 block mb-1">
+                      Step 2
+                    </span>
+                    <p className="text-[11px] text-slate-400 leading-normal">
+                      Snap or upload a clear photo of a crowded bookstore
+                      bookshelf.
+                    </p>
                   </div>
                   <div className="bg-slate-950/40 p-4 rounded-xl border border-slate-800/60">
-                    <span className="text-xs font-bold text-indigo-400 block mb-1">Step 3</span>
-                    <p className="text-[11px] text-slate-400 leading-normal">View personalized matching metrics and find the book position instantly.</p>
+                    <span className="text-xs font-bold text-indigo-400 block mb-1">
+                      Step 3
+                    </span>
+                    <p className="text-[11px] text-slate-400 leading-normal">
+                      Review personalized matches and exact physical shelf
+                      positions.
+                    </p>
                   </div>
                 </div>
 
                 <div className="text-xs text-indigo-400 font-medium animate-pulse mt-2">
-                  📸 Please activate your camera or upload a bookshelf image on the left!
+                  📸 Please activate your camera or upload a bookshelf image on
+                  the left!
                 </div>
               </div>
             )}
@@ -741,7 +1118,6 @@ export default function App() {
             {/* SCANNING SHIMMER STATE */}
             {isScanning && !currentResult && (
               <div className="space-y-6">
-                {/* Shimmer Hero */}
                 <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 h-56 animate-pulse flex flex-col justify-between">
                   <div className="space-y-2">
                     <div className="h-4 bg-slate-800 rounded w-1/4"></div>
@@ -749,10 +1125,12 @@ export default function App() {
                   </div>
                   <div className="h-10 bg-slate-800 rounded w-full"></div>
                 </div>
-                {/* Shimmer List */}
                 <div className="space-y-3">
                   {[1, 2, 3].map((n) => (
-                    <div key={n} className="bg-slate-900 border border-slate-800 rounded-xl p-4 h-24 animate-pulse flex gap-4">
+                    <div
+                      key={n}
+                      className="bg-slate-900 border border-slate-800 rounded-xl p-4 h-24 animate-pulse flex gap-4"
+                    >
                       <div className="w-12 h-full bg-slate-800 rounded"></div>
                       <div className="flex-1 space-y-2 py-1">
                         <div className="h-4 bg-slate-800 rounded w-3/4"></div>
@@ -767,7 +1145,26 @@ export default function App() {
             {/* SCANNING RESULTS CONTENT */}
             {currentResult && !isScanning && (
               <div className="space-y-6">
-                
+                {/* Partial Verification / Partial Batch Transparency Notice */}
+                {currentScanMeta &&
+                  (currentScanMeta.verificationIncomplete ||
+                    currentScanMeta.partialRecommendations) && (
+                    <div
+                      className="bg-amber-950/40 border border-amber-500/30 rounded-2xl p-3.5 flex items-start gap-3 text-left"
+                      role="status"
+                    >
+                      <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                      <div className="text-xs text-amber-200/90 space-y-1">
+                        {currentScanMeta.verificationWarning && (
+                          <p>{currentScanMeta.verificationWarning}</p>
+                        )}
+                        {currentScanMeta.recommendationWarning && (
+                          <p>{currentScanMeta.recommendationWarning}</p>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
                 {/* TOP MATCH BANNER SHOWCASE */}
                 {topRecommendedBook && (
                   <motion.div
@@ -775,36 +1172,53 @@ export default function App() {
                     animate={{ opacity: 1, scale: 1 }}
                     className="relative overflow-hidden bg-gradient-to-br from-indigo-950 via-slate-900 to-slate-900 border border-indigo-500/30 rounded-3xl p-6 shadow-xl"
                   >
-                    {/* Glowing highlight sphere */}
                     <div className="absolute top-0 right-0 w-64 h-64 bg-indigo-500/10 rounded-full blur-3xl pointer-events-none"></div>
-                    
+
                     <div className="relative flex flex-col md:flex-row items-start gap-6">
-                      
                       {/* Spine Cover Visual Mockup */}
                       <div className="w-24 md:w-28 aspect-[3/4] rounded-xl bg-indigo-600 flex flex-col justify-between p-4 shadow-lg shrink-0 select-none border border-indigo-400/20">
-                        <span className="text-[9px] uppercase tracking-wider font-extrabold text-indigo-200">#1 Top Match</span>
+                        <span className="text-[9px] uppercase tracking-wider font-extrabold text-indigo-200">
+                          #1 Top Match
+                        </span>
                         <div className="space-y-1 my-auto">
-                          <h4 className="text-sm font-black text-white leading-tight truncate">{topRecommendedBook.title}</h4>
-                          <p className="text-[10px] text-indigo-200 truncate">{topRecommendedBook.author}</p>
+                          <h4 className="text-sm font-black text-white leading-tight truncate">
+                            {topRecommendedBook.title}
+                          </h4>
+                          <p className="text-[10px] text-indigo-200 truncate">
+                            {topRecommendedBook.author}
+                          </p>
                         </div>
-                        <span className="text-[9px] text-indigo-300 font-mono mt-auto">{topRecommendedBook.genre}</span>
+                        <span className="text-[9px] text-indigo-300 font-mono mt-auto">
+                          {topRecommendedBook.genre}
+                        </span>
                       </div>
 
-                      <div className="space-y-3 text-left">
-                        <div className="flex items-center gap-2">
+                      <div className="space-y-3 text-left flex-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="bg-indigo-500 text-white text-[10px] font-bold px-2.5 py-0.5 rounded-full uppercase tracking-wider">
                             Perfect Pick
                           </span>
-                          <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-xs font-mono px-2 py-0.5 rounded-md font-bold">
-                            {topRecommendedBook.recommendationScore * 10}% match
-                          </span>
+                          {topRecommendedBook.recommendationAvailable !==
+                            false && (
+                            <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-xs font-mono px-2 py-0.5 rounded-md font-bold">
+                              {topRecommendedBook.recommendationScore * 10}%
+                              match
+                            </span>
+                          )}
+                          {topRecommendedBook.onToReadList && (
+                            <span className="bg-sky-500/20 text-sky-300 border border-sky-500/30 text-[10px] font-bold px-2 py-0.5 rounded-md">
+                              On To-Read List
+                            </span>
+                          )}
                         </div>
-                        
+
                         <div className="space-y-1">
                           <h3 className="text-xl font-bold text-white leading-tight">
                             {topRecommendedBook.title}
                           </h3>
-                          <p className="text-sm text-slate-400">By {topRecommendedBook.author}</p>
+                          <p className="text-sm text-slate-400">
+                            By {topRecommendedBook.author}
+                          </p>
                         </div>
 
                         <p className="text-xs text-slate-300 italic leading-relaxed bg-indigo-950/40 p-3 rounded-xl border border-indigo-900/40">
@@ -812,41 +1226,44 @@ export default function App() {
                         </p>
 
                         <div className="bg-slate-900/80 border border-indigo-500/10 p-2.5 rounded-xl flex items-center gap-2 text-xs text-slate-300">
-                          <span className="text-indigo-400 font-semibold shrink-0">📍 Position on Shelf:</span>
-                          <span className="font-mono text-white text-[11px] bg-slate-950 px-2 py-0.5 rounded border border-slate-800">{topRecommendedBook.shelfLocation}</span>
+                          <span className="text-indigo-400 font-semibold shrink-0">
+                            📍 Position on Shelf:
+                          </span>
+                          <span className="font-mono text-white text-[11px] bg-slate-950 px-2 py-0.5 rounded border border-slate-800">
+                            {topRecommendedBook.shelfLocation}
+                          </span>
                         </div>
 
-                        <div className="pt-2 flex items-center justify-between gap-4">
+                        <div className="pt-1 flex items-center justify-between gap-4">
                           <div className="text-xs text-slate-400 font-mono">
-                            Genre: <span className="text-slate-200 font-bold">{topRecommendedBook.genre}</span>
+                            Genre:{" "}
+                            <span className="text-slate-200 font-bold">
+                              {topRecommendedBook.genre}
+                            </span>
                           </div>
-                          
-                          <button
-                            onClick={() => {
-                              alert(`"${topRecommendedBook.title}" by ${topRecommendedBook.author} simulated purchase! Adding to your personal bookstore cart.`);
-                            }}
-                            className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs px-4 py-2 rounded-lg transition-all shadow-md flex items-center gap-1.5"
-                            id="btn-buy-top"
-                          >
-                            <Bookmark className="w-3.5 h-3.5" />
-                            Buy This Book
-                          </button>
+                          {topRecommendedBook.confidenceLevel ===
+                            "uncertain" && (
+                            <span className="text-[10px] font-mono text-amber-300 bg-amber-500/10 border border-amber-500/20 px-2 py-0.5 rounded">
+                              Partial spine text
+                            </span>
+                          )}
                         </div>
                       </div>
-
                     </div>
                   </motion.div>
                 )}
 
                 {/* SEARCH, FILTER AND STATS BOARD */}
                 <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-col md:flex-row gap-4 items-center justify-between">
-                  
                   {/* Results Count & Search */}
                   <div className="w-full md:w-auto flex items-center gap-3">
-                    <span className="text-xs font-mono text-slate-400 bg-slate-950 px-3 py-1.5 rounded-lg border border-slate-800/80">
-                      Detected: <span className="text-white font-bold">{currentResult.length}</span>
+                    <span className="text-xs font-mono text-slate-400 bg-slate-950 px-3 py-1.5 rounded-lg border border-slate-800/80 shrink-0">
+                      Detected:{" "}
+                      <span className="text-white font-bold">
+                        {currentResult.length}
+                      </span>
                     </span>
-                    
+
                     <div className="relative w-full md:w-64">
                       <Search className="w-4 h-4 absolute left-3 top-2.5 text-slate-500" />
                       <input
@@ -897,55 +1314,78 @@ export default function App() {
                       Already Read
                     </button>
                   </div>
-
                 </div>
 
                 {/* DETECTED BOOKS GRID */}
                 {filteredBooks.length === 0 ? (
                   <div className="bg-slate-900/40 border border-slate-800/60 rounded-2xl p-8 text-center text-slate-500 text-xs">
-                    No detected books match your search queries or active filters.
+                    {currentResult.length === 0
+                      ? "No identifiable books were detected in this photograph. Try taking a closer, well-lit photo of the spines."
+                      : "No detected books match your search queries or active filters."}
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     {filteredBooks.map((book, index) => {
-                      // Color schemes based on score and read status
-                      let borderClass = "border-slate-800 hover:border-slate-700 bg-slate-900/60";
+                      const isUnavailable =
+                        book.recommendationAvailable === false;
+                      let borderClass =
+                        "border-slate-800 hover:border-slate-700 bg-slate-900/60";
                       let badgeColor = "bg-slate-800 text-slate-400";
-                      let badgeText = `${book.recommendationScore}/10 Match`;
+                      let badgeText = isUnavailable
+                        ? "Score Unavailable"
+                        : `${book.recommendationScore}/10 Match`;
 
                       if (book.alreadyRead) {
-                        borderClass = "border-slate-800 bg-slate-900/30 opacity-70";
-                        badgeColor = "bg-emerald-950 text-emerald-400 border border-emerald-900";
+                        borderClass =
+                          "border-slate-800 bg-slate-900/30 opacity-75";
+                        badgeColor =
+                          "bg-emerald-950 text-emerald-400 border border-emerald-900";
                         badgeText = "Already Read";
-                      } else if (book.recommendationScore >= 8) {
-                        borderClass = "border-indigo-500/20 hover:border-indigo-500/40 bg-slate-900/80 shadow-indigo-500/5";
-                        badgeColor = "bg-indigo-500/10 text-indigo-300 border border-indigo-500/20";
-                      } else if (book.recommendationScore >= 5) {
-                        borderClass = "border-slate-800 hover:border-slate-700 bg-slate-900/60";
-                        badgeColor = "bg-amber-500/10 text-amber-300 border border-amber-500/20";
+                      } else if (!isUnavailable && book.recommendationScore >= 8) {
+                        borderClass =
+                          "border-indigo-500/20 hover:border-indigo-500/40 bg-slate-900/80 shadow-indigo-500/5";
+                        badgeColor =
+                          "bg-indigo-500/10 text-indigo-300 border border-indigo-500/20";
+                      } else if (!isUnavailable && book.recommendationScore >= 5) {
+                        borderClass =
+                          "border-slate-800 hover:border-slate-700 bg-slate-900/60";
+                        badgeColor =
+                          "bg-amber-500/10 text-amber-300 border border-amber-500/20";
                       }
 
                       return (
                         <motion.div
-                          key={book.title + index}
+                          key={book.detectionId || `${book.title}-${index}`}
                           layout
                           initial={{ opacity: 0, y: 10 }}
                           animate={{ opacity: 1, y: 0 }}
-                          transition={{ delay: index * 0.04 }}
+                          transition={{ delay: Math.min(index * 0.03, 0.4) }}
                           className={`border rounded-2xl p-4 flex flex-col justify-between gap-4 transition-all ${borderClass}`}
                         >
                           <div className="space-y-2 text-left">
                             <div className="flex items-start justify-between gap-2">
-                              <div className="space-y-0.5">
+                              <div className="space-y-0.5 min-w-0">
                                 <h4 className="text-sm font-bold text-white line-clamp-1">
                                   {book.title}
                                 </h4>
-                                <p className="text-xs text-slate-400 truncate">By {book.author}</p>
+                                <p className="text-xs text-slate-400 truncate">
+                                  By {book.author}
+                                </p>
                               </div>
-                              <span className={`text-[10px] font-bold font-mono px-2 py-0.5 rounded-md shrink-0 ${badgeColor}`}>
+                              <span
+                                className={`text-[10px] font-bold font-mono px-2 py-0.5 rounded-md shrink-0 ${badgeColor}`}
+                              >
                                 {badgeText}
                               </span>
                             </div>
+
+                            {book.onToReadList && !book.alreadyRead && (
+                              <div>
+                                <span className="inline-block text-[10px] font-bold bg-sky-500/15 text-sky-300 border border-sky-500/25 px-2 py-0.5 rounded-md">
+                                  On To-Read List
+                                </span>
+                              </div>
+                            )}
 
                             <p className="text-xs text-slate-300 line-clamp-2">
                               {book.synopsis}
@@ -956,32 +1396,42 @@ export default function App() {
                             </p>
 
                             <div className="mt-2.5 flex items-center gap-1.5 text-[11px] text-slate-300 bg-slate-950/40 rounded-xl p-2 border border-slate-800/50">
-                              <span className="text-indigo-400 font-semibold shrink-0">📍 Position:</span>
-                              <span className="text-white truncate font-mono">{book.shelfLocation}</span>
+                              <span className="text-indigo-400 font-semibold shrink-0">
+                                📍 Position:
+                              </span>
+                              <span className="text-white truncate font-mono">
+                                {book.shelfLocation}
+                              </span>
                             </div>
                           </div>
 
                           <div className="flex items-center justify-between border-t border-slate-800/60 pt-3 text-[10px] text-slate-500">
                             <span className="font-mono">
-                              Genre: <span className="text-slate-400 font-semibold">{book.genre}</span>
+                              Genre:{" "}
+                              <span className="text-slate-400 font-semibold">
+                                {book.genre}
+                              </span>
                             </span>
-                            
-                            <div className="flex items-center gap-1.5">
-                              {book.alreadyRead ? (
+
+                            <div className="flex items-center gap-2">
+                              {book.confidenceLevel === "uncertain" && (
+                                <span className="text-amber-400/90 font-mono">
+                                  Uncertain spine
+                                </span>
+                              )}
+                              {book.alreadyRead && (
                                 <span className="text-emerald-400 font-semibold flex items-center gap-0.5 select-none">
                                   <CheckCircle className="w-3 h-3" />
-                                  Goodreads Read
+                                  Read
+                                  {book.matchedHistoryRating
+                                    ? ` (${book.matchedHistoryRating}★)`
+                                    : ""}
                                 </span>
-                              ) : (
-                                <button
-                                  onClick={() => {
-                                    alert(`"${book.title}" simulated purchase! Adding to bookstore cart.`);
-                                  }}
-                                  className="text-[10px] font-bold text-indigo-400 hover:text-indigo-300 bg-indigo-500/5 hover:bg-indigo-500/10 border border-indigo-500/10 px-2.5 py-1 rounded-md transition-all"
-                                  id={`btn-purchase-${index}`}
-                                >
-                                  Buy Book
-                                </button>
+                              )}
+                              {!book.alreadyRead && book.currentlyReading && (
+                                <span className="text-sky-400 font-semibold select-none">
+                                  Currently Reading
+                                </span>
                               )}
                             </div>
                           </div>
@@ -990,14 +1440,10 @@ export default function App() {
                     })}
                   </div>
                 )}
-
               </div>
             )}
-
           </section>
-
         </div>
-
       </main>
 
       {/* RECENT SCAN HISTORY FOOTER BLOCK */}
@@ -1022,8 +1468,13 @@ export default function App() {
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-5 gap-4">
               {scanHistory.map((item) => {
                 const bestPick = [...item.books]
-                  .filter((b) => !b.alreadyRead)
-                  .sort((a, b) => b.recommendationScore - a.recommendationScore)[0];
+                  .filter(
+                    (b) =>
+                      !b.alreadyRead && b.recommendationAvailable !== false
+                  )
+                  .sort(
+                    (a, b) => b.recommendationScore - a.recommendationScore
+                  )[0];
                 const headlineBook = bestPick || item.books[0];
 
                 return (
@@ -1031,6 +1482,7 @@ export default function App() {
                     key={item.id}
                     onClick={() => {
                       setCurrentResult(item.books);
+                      setCurrentScanMeta(null);
                       setScanError(null);
                     }}
                     className="bg-slate-950/60 border border-slate-800/80 hover:border-indigo-500/40 hover:bg-slate-900/70 p-4 rounded-xl text-left transition-all group flex flex-col justify-between gap-3 cursor-pointer"
@@ -1059,10 +1511,15 @@ export default function App() {
 
                     <div className="pt-2 border-t border-slate-800/60 space-y-1.5">
                       <span className="block text-[10px] text-slate-500">
-                        {new Date(item.timestamp).toLocaleDateString()} at {new Date(item.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                        {new Date(item.timestamp).toLocaleDateString()} at{" "}
+                        {new Date(item.timestamp).toLocaleTimeString([], {
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })}
                       </span>
                       <span className="inline-block text-[10px] font-mono bg-slate-800/90 text-slate-300 px-2 py-0.5 rounded">
-                        {item.books.length} {item.books.length === 1 ? "Book" : "Books"} Detected
+                        {item.books.length}{" "}
+                        {item.books.length === 1 ? "Book" : "Books"} Detected
                       </span>
                     </div>
                   </button>
@@ -1095,8 +1552,12 @@ export default function App() {
             >
               <div className="p-6 border-b border-slate-800 flex items-center justify-between">
                 <div>
-                  <h3 className="text-lg font-bold text-white">Reading Profile Settings</h3>
-                  <p className="text-xs text-slate-400">Configure Goodreads data and match engine preferences.</p>
+                  <h3 className="text-lg font-bold text-white">
+                    Reading Profile Settings
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Configure Goodreads data and match engine preferences.
+                  </p>
                 </div>
                 <button
                   onClick={() => setShowPreferencesDrawer(false)}
@@ -1108,13 +1569,19 @@ export default function App() {
               </div>
 
               <div className="flex-1 overflow-y-auto p-6 space-y-6">
-                
-                {/* 1. GOODREADS SYNC */}
-                <div className="space-y-2">
+                {/* 1. GOODREADS SYNC & CSV IMPORT */}
+                <div className="space-y-3">
                   <div className="flex items-center justify-between">
-                    <label className="text-xs font-bold text-slate-400 uppercase tracking-wider block">Goodreads Profile ID</label>
+                    <label
+                      htmlFor="input-goodreads-id"
+                      className="text-xs font-bold text-slate-400 uppercase tracking-wider block"
+                    >
+                      Goodreads Profile ID or URL
+                    </label>
                     <button
-                      onClick={() => syncGoodreadsBooks(preferences.goodreadsUserId)}
+                      onClick={() =>
+                        void syncGoodreadsBooks(preferences.goodreadsUserId)
+                      }
                       disabled={isSyncingGoodreads}
                       className="text-[10px] bg-indigo-600/25 hover:bg-indigo-600/40 text-indigo-300 disabled:opacity-50 px-2.5 py-1 rounded-md font-bold transition-all flex items-center gap-1 cursor-pointer"
                       id="btn-sync-goodreads"
@@ -1122,7 +1589,7 @@ export default function App() {
                       {isSyncingGoodreads ? (
                         <>
                           <RefreshCw className="w-3 h-3 animate-spin" />
-                          Syncing...
+                          Syncing All Pages...
                         </>
                       ) : (
                         <>
@@ -1132,33 +1599,94 @@ export default function App() {
                       )}
                     </button>
                   </div>
+
                   <input
                     type="text"
                     value={preferences.goodreadsUserId}
-                    onChange={(e) => savePreferences({ ...preferences, goodreadsUserId: e.target.value })}
+                    onChange={(e) =>
+                      savePreferences({
+                        ...preferences,
+                        goodreadsUserId: e.target.value,
+                      })
+                    }
                     className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500/50 rounded-xl py-2 px-3 text-xs text-slate-200 focus:outline-none transition-all font-mono"
-                    placeholder="E.g. 81796531-joel-sinofsky"
+                    placeholder="81796531-joel-sinofsky or https://www.goodreads.com/..."
                     id="input-goodreads-id"
                   />
-                  {goodreadsSyncSuccess && (
-                    <p className="text-[10px] text-emerald-400 flex items-center gap-1 font-semibold animate-pulse">
-                      <Check className="w-3 h-3" />
-                      Read list synchronized successfully with Goodreads!
-                    </p>
+
+                  {/* Explicit 4-state Goodreads sync result banner */}
+                  {goodreadsSyncFeedback && (
+                    <div
+                      className={`rounded-xl p-2.5 border text-[11px] leading-relaxed ${
+                        goodreadsSyncFeedback.status === "success"
+                          ? "bg-emerald-950/40 border-emerald-500/30 text-emerald-300"
+                          : goodreadsSyncFeedback.status === "partial"
+                          ? "bg-amber-950/40 border-amber-500/30 text-amber-200"
+                          : goodreadsSyncFeedback.status === "empty"
+                          ? "bg-slate-950 border-slate-700 text-slate-300"
+                          : "bg-red-950/40 border-red-500/30 text-red-300"
+                      }`}
+                      id="status-goodreads-sync"
+                    >
+                      <div className="font-bold">
+                        {goodreadsSyncFeedback.statusLabel}
+                      </div>
+                      <div className="text-[10px] opacity-90 mt-0.5">
+                        {goodreadsSyncFeedback.message}
+                      </div>
+                    </div>
                   )}
-                  {goodreadsSyncError && (
-                    <p className="text-[10px] text-amber-400 font-medium">
-                      ⚠️ {goodreadsSyncError} (using fallback shelf)
-                    </p>
-                  )}
-                  <p className="text-[10px] text-slate-500 leading-normal">
-                    This account is scanned for previous reads to prevent recommending books you have already read or bought.
-                  </p>
+
+                  {/* Minimal Goodreads CSV Import Control */}
+                  <div className="pt-1">
+                    <div className="flex items-center justify-between gap-2 bg-slate-950/70 border border-slate-800 rounded-xl p-2.5">
+                      <div className="min-w-0">
+                        <span className="text-[11px] font-semibold text-slate-200 block">
+                          Import Goodreads CSV Export
+                        </span>
+                        <span className="text-[10px] text-slate-500 block">
+                          Supports private profiles, ratings &amp; To-Read shelf
+                        </span>
+                      </div>
+                      <label
+                        htmlFor="input-goodreads-csv"
+                        className="shrink-0 text-[10px] font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 px-3 py-1.5 rounded-lg cursor-pointer transition-all flex items-center gap-1"
+                      >
+                        <Upload className="w-3 h-3 text-indigo-400" />
+                        Choose CSV
+                      </label>
+                      <input
+                        ref={csvFileInputRef}
+                        type="file"
+                        accept=".csv,text/csv"
+                        onChange={handleGoodreadsCsvUpload}
+                        className="hidden"
+                        id="input-goodreads-csv"
+                      />
+                    </div>
+                    {csvImportStatus && (
+                      <p
+                        className={`text-[10px] mt-1.5 font-medium ${
+                          csvImportStatus.type === "success"
+                            ? "text-emerald-400"
+                            : "text-red-400"
+                        }`}
+                        id="status-csv-import"
+                      >
+                        {csvImportStatus.message}
+                      </p>
+                    )}
+                  </div>
                 </div>
 
                 {/* 2. CURRENT TARGET NOTES */}
                 <div className="space-y-2">
-                  <label className="text-xs font-bold text-slate-400 uppercase tracking-wider block">What are you looking to read today?</label>
+                  <label
+                    htmlFor="textarea-reading-goal"
+                    className="text-xs font-bold text-slate-400 uppercase tracking-wider block"
+                  >
+                    What are you looking to read today?
+                  </label>
                   <textarea
                     value={notesInput}
                     onChange={(e) => setNotesInput(e.target.value)}
@@ -1168,21 +1696,35 @@ export default function App() {
                     id="textarea-reading-goal"
                   />
                   <p className="text-[10px] text-slate-500">
-                    E.g. &ldquo;Looking for an easy fiction page-turner&rdquo; or &ldquo;A deeply analytical business biography.&rdquo;
+                    E.g. &ldquo;Looking for an easy fiction page-turner&rdquo;
+                    or &ldquo;A deeply analytical business biography.&rdquo;
                   </p>
                 </div>
 
                 {/* 3. FAVORITE GENRES TAGS */}
                 <div className="space-y-3">
-                  <label className="text-xs font-bold text-slate-400 uppercase tracking-wider block">Favorite Genres</label>
+                  <label
+                    htmlFor="input-add-genre"
+                    className="text-xs font-bold text-slate-400 uppercase tracking-wider block"
+                  >
+                    Favorite Genres
+                  </label>
                   <div className="flex flex-wrap gap-1.5">
                     {preferences.favoriteGenres.map((g) => (
-                      <span key={g} className="text-xs bg-indigo-500/15 text-indigo-300 px-2.5 py-1 rounded-lg border border-indigo-500/20 flex items-center gap-1">
+                      <span
+                        key={g}
+                        className="text-xs bg-indigo-500/15 text-indigo-300 px-2.5 py-1 rounded-lg border border-indigo-500/20 flex items-center gap-1"
+                      >
                         {g}
                         <button
                           onClick={() => {
-                            const updated = preferences.favoriteGenres.filter(item => item !== g);
-                            savePreferences({ ...preferences, favoriteGenres: updated });
+                            const updated = preferences.favoriteGenres.filter(
+                              (item) => item !== g
+                            );
+                            savePreferences({
+                              ...preferences,
+                              favoriteGenres: updated,
+                            });
                           }}
                           className="text-indigo-400 hover:text-indigo-200"
                         >
@@ -1199,8 +1741,18 @@ export default function App() {
                       onChange={(e) => setNewGenre(e.target.value)}
                       onKeyDown={(e) => {
                         if (e.key === "Enter" && newGenre.trim()) {
-                          if (!preferences.favoriteGenres.includes(newGenre.trim())) {
-                            savePreferences({ ...preferences, favoriteGenres: [...preferences.favoriteGenres, newGenre.trim()] });
+                          if (
+                            !preferences.favoriteGenres.includes(
+                              newGenre.trim()
+                            )
+                          ) {
+                            savePreferences({
+                              ...preferences,
+                              favoriteGenres: [
+                                ...preferences.favoriteGenres,
+                                newGenre.trim(),
+                              ],
+                            });
                           }
                           setNewGenre("");
                         }
@@ -1210,8 +1762,17 @@ export default function App() {
                     />
                     <button
                       onClick={() => {
-                        if (newGenre.trim() && !preferences.favoriteGenres.includes(newGenre.trim())) {
-                          savePreferences({ ...preferences, favoriteGenres: [...preferences.favoriteGenres, newGenre.trim()] });
+                        if (
+                          newGenre.trim() &&
+                          !preferences.favoriteGenres.includes(newGenre.trim())
+                        ) {
+                          savePreferences({
+                            ...preferences,
+                            favoriteGenres: [
+                              ...preferences.favoriteGenres,
+                              newGenre.trim(),
+                            ],
+                          });
                         }
                         setNewGenre("");
                       }}
@@ -1223,60 +1784,110 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* 4. ALREADY READ BOOKS (Goodreads Sync representation) */}
+                {/* 4. ALREADY READ BOOKS (Structured Goodreads + Manual History) */}
                 <div className="space-y-3">
-                  <label className="text-xs font-bold text-slate-400 uppercase tracking-wider block">Your Reading History ({preferences.readBooks.length} books)</label>
-                  <p className="text-[10px] text-slate-500">Books listed here will be flagged as &ldquo;Already Read&rdquo; and given custom status.</p>
-                  
-                  <div className="max-h-[160px] overflow-y-auto bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-1.5 custom-scrollbar">
-                    {preferences.readBooks.map((b) => (
-                      <div key={b} className="flex items-center justify-between text-xs text-slate-300 py-1 border-b border-slate-800/40 last:border-0">
-                        <span className="truncate">{b}</span>
-                        <button
-                          onClick={() => {
-                            const updated = preferences.readBooks.filter(item => item !== b);
-                            savePreferences({ ...preferences, readBooks: updated });
-                          }}
-                          className="text-red-400 hover:text-red-300 p-0.5"
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor="input-add-read-book"
+                      className="text-xs font-bold text-slate-400 uppercase tracking-wider block"
+                    >
+                      Your Reading History ({completedReadEntries.length} read)
+                    </label>
+                    {(toReadEntriesCount > 0 || currentlyReadingCount > 0) && (
+                      <span className="text-[10px] text-sky-400 font-mono">
+                        +{toReadEntriesCount} to-read
+                        {currentlyReadingCount > 0
+                          ? `, ${currentlyReadingCount} active`
+                          : ""}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[10px] text-slate-500">
+                    Completed books listed here are matched deterministically by
+                    Goodreads ID or title &amp; author, using star ratings to
+                    guide recommendations.
+                  </p>
+
+                  <div className="max-h-[175px] overflow-y-auto bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-1.5 custom-scrollbar">
+                    {completedReadEntries.length === 0 ? (
+                      <p className="text-[11px] text-slate-500 py-2 text-center">
+                        No read books loaded yet. Sync Goodreads, import a CSV,
+                        or add books manually below.
+                      </p>
+                    ) : (
+                      completedReadEntries.map((entry, idx) => (
+                        <div
+                          key={`${entry.goodreadsBookId || entry.title}-${idx}`}
+                          className="flex items-center justify-between gap-2 text-xs text-slate-300 py-1 border-b border-slate-800/40 last:border-0"
                         >
-                          <Trash className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    ))}
+                          <div className="min-w-0 flex-1">
+                            <span className="truncate block font-medium text-slate-200">
+                              {entry.title}
+                            </span>
+                            {(entry.author || entry.source === "manual") && (
+                              <span className="truncate block text-[10px] text-slate-500">
+                                {entry.author || "Manual entry"}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {entry.userRating ? (
+                              <span className="text-[10px] font-mono text-amber-300 bg-amber-500/10 px-1.5 py-0.5 rounded flex items-center gap-0.5">
+                                {entry.userRating}
+                                <Star className="w-2.5 h-2.5 fill-amber-300 text-amber-300" />
+                              </span>
+                            ) : null}
+                            <button
+                              onClick={() => handleRemoveReadingEntry(idx)}
+                              className="text-red-400 hover:text-red-300 p-0.5"
+                              title="Remove from reading history"
+                            >
+                              <Trash className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))
+                    )}
                   </div>
 
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      placeholder="Add read book title..."
-                      value={newBookRead}
-                      onChange={(e) => setNewBookRead(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && newBookRead.trim()) {
-                          if (!preferences.readBooks.includes(newBookRead.trim())) {
-                            savePreferences({ ...preferences, readBooks: [...preferences.readBooks, newBookRead.trim()] });
+                  <div className="space-y-2">
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        placeholder="Add read book title..."
+                        value={newBookRead}
+                        onChange={(e) => setNewBookRead(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            handleAddManualReadBook();
                           }
-                          setNewBookRead("");
-                        }
-                      }}
-                      className="flex-1 bg-slate-950 border border-slate-800 focus:border-indigo-500/50 rounded-xl py-1.5 px-3 text-xs text-slate-200 focus:outline-none transition-all"
-                      id="input-add-read-book"
-                    />
-                    <button
-                      onClick={() => {
-                        if (newBookRead.trim() && !preferences.readBooks.includes(newBookRead.trim())) {
-                          savePreferences({ ...preferences, readBooks: [...preferences.readBooks, newBookRead.trim()] });
-                        }
-                        setNewBookRead("");
-                      }}
-                      className="bg-slate-800 hover:bg-slate-700 px-3 rounded-xl text-xs font-semibold text-slate-200"
-                      id="btn-add-read-book"
-                    >
-                      Add
-                    </button>
+                        }}
+                        className="flex-1 bg-slate-950 border border-slate-800 focus:border-indigo-500/50 rounded-xl py-1.5 px-3 text-xs text-slate-200 focus:outline-none transition-all"
+                        id="input-add-read-book"
+                      />
+                      <input
+                        type="text"
+                        placeholder="Author (optional)"
+                        value={newBookAuthor}
+                        onChange={(e) => setNewBookAuthor(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            handleAddManualReadBook();
+                          }
+                        }}
+                        className="w-32 bg-slate-950 border border-slate-800 focus:border-indigo-500/50 rounded-xl py-1.5 px-2.5 text-xs text-slate-200 focus:outline-none transition-all"
+                        id="input-add-read-author"
+                      />
+                      <button
+                        onClick={handleAddManualReadBook}
+                        className="bg-slate-800 hover:bg-slate-700 px-3 rounded-xl text-xs font-semibold text-slate-200"
+                        id="btn-add-read-book"
+                      >
+                        Add
+                      </button>
+                    </div>
                   </div>
                 </div>
-
               </div>
 
               {/* Drawer footer save call */}
@@ -1285,7 +1896,7 @@ export default function App() {
                   onClick={() => {
                     savePreferences({
                       ...preferences,
-                      notes: notesInput
+                      notes: notesInput,
                     });
                     setShowPreferencesDrawer(false);
                   }}
@@ -1306,7 +1917,6 @@ export default function App() {
           </>
         )}
       </AnimatePresence>
-
     </div>
   );
 }
