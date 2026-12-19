@@ -1,0 +1,6 @@
+{
+  "name": "Bookshelf Scanner & Recommender",
+  "description": "Upload or take a photo of a bookstore shelf to instantly identify the books and get personalized recommendations matching your Goodreads preferences.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
