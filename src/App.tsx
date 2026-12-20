@@ -1145,22 +1145,16 @@ export default function App() {
             {/* SCANNING RESULTS CONTENT */}
             {currentResult && !isScanning && (
               <div className="space-y-6">
-                {/* Partial Verification / Partial Batch Transparency Notice */}
-                {currentScanMeta &&
-                  (currentScanMeta.verificationIncomplete ||
-                    currentScanMeta.partialRecommendations) && (
+                {/* Partial Recommendation Batch Transparency Notice */}
+                {currentScanMeta?.partialRecommendations &&
+                  currentScanMeta.recommendationWarning && (
                     <div
                       className="bg-amber-950/40 border border-amber-500/30 rounded-2xl p-3.5 flex items-start gap-3 text-left"
                       role="status"
                     >
                       <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
                       <div className="text-xs text-amber-200/90 space-y-1">
-                        {currentScanMeta.verificationWarning && (
-                          <p>{currentScanMeta.verificationWarning}</p>
-                        )}
-                        {currentScanMeta.recommendationWarning && (
-                          <p>{currentScanMeta.recommendationWarning}</p>
-                        )}
+                        <p>{currentScanMeta.recommendationWarning}</p>
                       </div>
                     </div>
                   )}

@@ -33,7 +33,7 @@ export interface DetectedBook {
   shelfLocation: string;
   orientation: "vertical" | "horizontal" | "angled";
   boundingBox?: BoundingBox;
-  sourcePass: "stage1" | "stage2_recovered" | "stage2_upgraded";
+  sourcePass: "stage1";
 }
 
 export type ReadingShelfType = "read" | "to-read" | "currently-reading";
@@ -98,7 +98,7 @@ export interface EnrichedBook {
 export type ScanProgressEvent =
   | {
       type: "progress";
-      stage: "stage1" | "stage2" | "matching" | "stage3";
+      stage: "stage1" | "matching" | "stage2";
       message: string;
       detail?: Record<string, number | string | boolean>;
     }
@@ -114,17 +114,12 @@ export type ScanProgressEvent =
 
 export interface ScanResponseMeta {
   scanId: string;
-  stage1DetectedCount: number;
-  regionsAnalyzed: number;
-  stage2RecoveredCount: number;
-  stage2UpgradedCount: number;
+  detectedCount: number;
   duplicatesReconciled: number;
   uncertainCount: number;
   finalBookCount: number;
   recommendationsGenerated: number;
   recommendationsUnavailable: number;
-  verificationIncomplete: boolean;
-  verificationWarning?: string;
   partialRecommendations: boolean;
   recommendationWarning?: string;
 }

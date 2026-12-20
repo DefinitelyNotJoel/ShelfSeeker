@@ -2,7 +2,6 @@ import express from "express";
 import path from "path";
 import dotenv from "dotenv";
 import { GEMINI_CONFIG } from "./server/config/geminiConfig";
-import { SCANNER_CONFIG } from "./server/config/scannerConfig";
 import { scanBookshelfInventory } from "./server/services/bookshelfScanner";
 import { ScanDiagnosticsCollector } from "./server/services/diagnostics";
 import { syncGoodreadsReadShelf } from "./server/services/goodreadsService";
@@ -28,7 +27,6 @@ export function createApp() {
       status: "ok",
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
       model: GEMINI_CONFIG.model,
-      secondaryVerificationEnabled: SCANNER_CONFIG.secondaryScan.enabled,
     });
   });
 
@@ -108,7 +106,7 @@ export function createApp() {
         res.flushHeaders?.();
       }
 
-      // Stage 1 + Stage 2: Unbiased Full-Image Detection + High-Resolution Regional Verification
+      // Stage 1: Single-Pass Unbiased Full-Image Book Detection
       const detectionOutcome = await scanBookshelfInventory({
         mimeType,
         base64Data,
@@ -116,7 +114,7 @@ export function createApp() {
         onProgress: wantsStream ? sendSseEvent : undefined,
       });
 
-      // Stage 3: Deterministic Reading History Matching + Batched Personalized Recommendations
+      // Stage 2: Deterministic Reading History Matching + Parallel Batched Personalized Recommendations
       const recommendationOutcome = await generateRecommendationsForInventory({
         detectedBooks: detectionOutcome.books,
         preferences,
@@ -133,10 +131,7 @@ export function createApp() {
 
       const meta: ScanResponseMeta = {
         scanId: diagnostics.scanId,
-        stage1DetectedCount: detectionOutcome.stage1DetectedCount,
-        regionsAnalyzed: detectionOutcome.regionsAnalyzed,
-        stage2RecoveredCount: detectionOutcome.stage2RecoveredCount,
-        stage2UpgradedCount: detectionOutcome.stage2UpgradedCount,
+        detectedCount: detectionOutcome.detectedCount,
         duplicatesReconciled: detectionOutcome.duplicatesReconciled,
         uncertainCount: detectionOutcome.uncertainCount,
         finalBookCount: recommendationOutcome.books.length,
@@ -144,8 +139,6 @@ export function createApp() {
           recommendationOutcome.recommendationsGenerated,
         recommendationsUnavailable:
           recommendationOutcome.recommendationsUnavailable,
-        verificationIncomplete: detectionOutcome.verificationIncomplete,
-        verificationWarning: detectionOutcome.verificationWarning,
         partialRecommendations: recommendationOutcome.partialRecommendations,
         recommendationWarning: recommendationOutcome.recommendationWarning,
       };

@@ -10,27 +10,22 @@ export interface TokenUsageMetrics {
 export interface ScanDiagnosticsSummary {
   scanId: string;
   imageDimensions: { width: number; height: number } | null;
-  stage1DetectedCount: number;
-  regionsAnalyzed: number;
-  stage2RecoveredCount: number;
-  stage2UpgradedCount: number;
+  detectedCount: number;
   duplicatesReconciled: number;
   uncertainCount: number;
   finalBookCount: number;
   recommendationsGenerated: number;
   recommendationsFailedOrIncomplete: number;
   stageDurationsMs: {
-    stage1: number;
-    stage2: number;
+    detection: number;
     matching: number;
-    stage3: number;
+    recommendations: number;
     total: number;
   };
   totalGeminiRequests: number;
   tokenUsage: TokenUsageMetrics;
   truncationEvents: number;
   retryEvents: number;
-  verificationIncomplete: boolean;
   partialRecommendations: boolean;
 }
 
@@ -47,20 +42,16 @@ export class ScanDiagnosticsCollector {
   public readonly scanId: string;
   private readonly startedAtMs: number;
   private imageDimensions: { width: number; height: number } | null = null;
-  private stage1DetectedCount = 0;
-  private regionsAnalyzed = 0;
-  private stage2RecoveredCount = 0;
-  private stage2UpgradedCount = 0;
+  private detectedCount = 0;
   private duplicatesReconciled = 0;
   private uncertainCount = 0;
   private finalBookCount = 0;
   private recommendationsGenerated = 0;
   private recommendationsFailedOrIncomplete = 0;
   private stageDurationsMs = {
-    stage1: 0,
-    stage2: 0,
+    detection: 0,
     matching: 0,
-    stage3: 0,
+    recommendations: 0,
   };
   private totalGeminiRequests = 0;
   private tokenUsage: TokenUsageMetrics = {
@@ -70,7 +61,6 @@ export class ScanDiagnosticsCollector {
   };
   private truncationEvents = 0;
   private retryEvents = 0;
-  private verificationIncomplete = false;
   private partialRecommendations = false;
 
   constructor(scanId?: string) {
@@ -104,30 +94,22 @@ export class ScanDiagnosticsCollector {
   }
 
   recordStageDuration(
-    stage: "stage1" | "stage2" | "matching" | "stage3",
+    stage: "detection" | "matching" | "recommendations",
     durationMs: number
   ): void {
     this.stageDurationsMs[stage] = Math.max(0, Math.round(durationMs));
   }
 
   setDetectionMetrics(metrics: {
-    stage1DetectedCount: number;
-    regionsAnalyzed: number;
-    stage2RecoveredCount: number;
-    stage2UpgradedCount: number;
+    detectedCount: number;
     duplicatesReconciled: number;
     uncertainCount: number;
     finalBookCount: number;
-    verificationIncomplete: boolean;
   }): void {
-    this.stage1DetectedCount = metrics.stage1DetectedCount;
-    this.regionsAnalyzed = metrics.regionsAnalyzed;
-    this.stage2RecoveredCount = metrics.stage2RecoveredCount;
-    this.stage2UpgradedCount = metrics.stage2UpgradedCount;
+    this.detectedCount = metrics.detectedCount;
     this.duplicatesReconciled = metrics.duplicatesReconciled;
     this.uncertainCount = metrics.uncertainCount;
     this.finalBookCount = metrics.finalBookCount;
-    this.verificationIncomplete = metrics.verificationIncomplete;
   }
 
   setRecommendationMetrics(metrics: {
@@ -145,10 +127,7 @@ export class ScanDiagnosticsCollector {
     return {
       scanId: this.scanId,
       imageDimensions: this.imageDimensions,
-      stage1DetectedCount: this.stage1DetectedCount,
-      regionsAnalyzed: this.regionsAnalyzed,
-      stage2RecoveredCount: this.stage2RecoveredCount,
-      stage2UpgradedCount: this.stage2UpgradedCount,
+      detectedCount: this.detectedCount,
       duplicatesReconciled: this.duplicatesReconciled,
       uncertainCount: this.uncertainCount,
       finalBookCount: this.finalBookCount,
@@ -162,15 +141,12 @@ export class ScanDiagnosticsCollector {
       tokenUsage: { ...this.tokenUsage },
       truncationEvents: this.truncationEvents,
       retryEvents: this.retryEvents,
-      verificationIncomplete: this.verificationIncomplete,
       partialRecommendations: this.partialRecommendations,
     };
   }
 
   emitLog(): void {
     if (!SCANNER_CONFIG.diagnosticsEnabled) return;
-    // Strict redaction guarantee: only numeric/structural counters and scan ID are logged.
-    // Never logs API keys, image buffers, reading histories, or user notes.
     console.info(
       "[ShelfSeeker:ScanDiagnostics]",
       JSON.stringify(this.getSummary())
@@ -182,6 +158,5 @@ export function logGoodreadsSyncDiagnostics(
   summary: GoodreadsSyncDiagnosticsSummary
 ): void {
   if (!SCANNER_CONFIG.diagnosticsEnabled) return;
-  // Never logs raw book lists or user identifiers beyond structural sync metrics.
   console.info("[ShelfSeeker:GoodreadsDiagnostics]", JSON.stringify(summary));
 }

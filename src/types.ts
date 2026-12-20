@@ -39,17 +39,12 @@ export interface ReadingPreferences {
 
 export interface ScanResponseMeta {
   scanId: string;
-  stage1DetectedCount: number;
-  regionsAnalyzed: number;
-  stage2RecoveredCount: number;
-  stage2UpgradedCount: number;
+  detectedCount: number;
   duplicatesReconciled: number;
   uncertainCount: number;
   finalBookCount: number;
   recommendationsGenerated: number;
   recommendationsUnavailable: number;
-  verificationIncomplete: boolean;
-  verificationWarning?: string;
   partialRecommendations: boolean;
   recommendationWarning?: string;
 }

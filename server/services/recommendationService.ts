@@ -199,7 +199,7 @@ export async function generateRecommendationsForInventory(params: {
 
   const defaultExecutor: RecommendationBatchExecutor = async (batch, context) =>
     generateStructuredJson<BookRecommendationItem[]>({
-      stageName: "Stage 3 Personalized Recommendations",
+      stageName: "Stage 2 Personalized Recommendations",
       systemInstruction: BOOK_RECOMMENDATION_SYSTEM_INSTRUCTION,
       promptText: buildBookRecommendationPrompt(batch, context),
       responseSchema: BOOK_RECOMMENDATION_RESPONSE_SCHEMA,
@@ -210,43 +210,56 @@ export async function generateRecommendationsForInventory(params: {
 
   const executor = customBatchExecutor ?? defaultExecutor;
 
-  // 3. Process batches sequentially (or bounded) with live stage progress
-  const stage3Start = Date.now();
+  // 3. Process batches concurrently (bounded by batchConcurrency) for low latency
+  const recStart = Date.now();
   const mergedRecommendations = new Map<string, BookRecommendationItem>();
   let anyBatchHadFailure = false;
+  let completedBatches = 0;
 
   onProgress?.({
     type: "progress",
-    stage: "stage3",
-    message: `Stage 3/3: Generating personalized recommendations across ${batches.length} ${
-      batches.length === 1 ? "batch" : "batches"
+    stage: "stage2",
+    message: `Stage 2/2: Scoring personalized recommendations${
+      batches.length > 1 ? ` across ${batches.length} parallel batches` : ""
     }...`,
   });
 
-  for (let i = 0; i < batches.length; i++) {
-    const batch = batches[i];
-    const outcome = await executeBatchWithAdaptiveSplit(
-      batch,
-      tasteContext,
-      executor,
-      GEMINI_CONFIG.recommendation.minBatchSizeOnRetry
-    );
+  const concurrency = Math.min(
+    Math.max(1, GEMINI_CONFIG.recommendation.batchConcurrency),
+    batches.length
+  );
+  let nextBatchIdx = 0;
 
-    for (const [detId, rec] of outcome.resultsById.entries()) {
-      mergedRecommendations.set(detId, rec);
-    }
-    if (outcome.hadFailure) {
-      anyBatchHadFailure = true;
-    }
+  await Promise.all(
+    Array.from({ length: concurrency }, async () => {
+      while (nextBatchIdx < batches.length) {
+        const idx = nextBatchIdx++;
+        const batch = batches[idx];
+        const outcome = await executeBatchWithAdaptiveSplit(
+          batch,
+          tasteContext,
+          executor,
+          GEMINI_CONFIG.recommendation.minBatchSizeOnRetry
+        );
 
-    onProgress?.({
-      type: "progress",
-      stage: "stage3",
-      message: `Scored batch ${i + 1}/${batches.length} (${mergedRecommendations.size}/${detectedBooks.length} books enriched).`,
-    });
-  }
+        for (const [detId, rec] of outcome.resultsById.entries()) {
+          mergedRecommendations.set(detId, rec);
+        }
+        if (outcome.hadFailure) {
+          anyBatchHadFailure = true;
+        }
+        completedBatches++;
 
-  diagnostics?.recordStageDuration("stage3", Date.now() - stage3Start);
+        onProgress?.({
+          type: "progress",
+          stage: "stage2",
+          message: `Scored batch ${completedBatches}/${batches.length} (${mergedRecommendations.size}/${detectedBooks.length} books enriched).`,
+        });
+      }
+    })
+  );
+
+  diagnostics?.recordStageDuration("recommendations", Date.now() - recStart);
 
   // 4. Merge back 1-to-1 into finalized detection inventory WITHOUT omitting or replacing any book
   let recommendationsGenerated = 0;
